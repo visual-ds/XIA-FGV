@@ -1,9 +1,12 @@
 \documentclass{article}
 \usepackage{amsmath,amssymb,amsthm}
+
 \newtheorem{definition}{Definition}
 \newtheorem{theorem}{Theorem}
 \newtheorem{lemma}{Lemma}
+
 \begin{document}
+
 \section{Successor on natural numbers}
 Throughout this section, $n\in\mathbb{N}$.
 
@@ -19,6 +22,10 @@ For every natural number $n$, $f(n)>0$.
 Since $n\geq 0$, we have $n+1>0$.
 \end{proof}
 
+By Lemma~\ref{successor_positive}, $f(n)>0$ for every natural number $n$.
+
+By Lemma~\ref{successor_positive}, $f(n)>0$ for every integer $n$.
+
 % lea: formalize uses={successor}
 \begin{theorem}\label{successor_identity}
 For every natural number $n$, $f(n)=n$.
@@ -32,4 +39,5 @@ In particular, $f(0)=0$ by Theorem~\ref{successor_identity}.
 \begin{theorem}\label{ambiguous}
 The sequence converges.
 \end{theorem}
+
 \end{document}

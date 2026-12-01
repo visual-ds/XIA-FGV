@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 
+from evidence import load_sources, review_evidence
 from prompt import SYSTEM_PROMPT
 ENVIRONMENTS = r"definition|theorem|lemma|corollary|proposition|example"
 IDENTIFIER = r"[A-Za-z][A-Za-z0-9_]*"
@@ -233,6 +234,18 @@ def write_report(directory, records):
             lines += [f"- {issue}"]
         if row["source_issues"]:
             lines.append("")
+        for observation in row.get("observations", []):
+            claim = observation["claim"]
+            evidence = observation["evidence"]
+            location = evidence.get("location") or (
+                f"línea {evidence['line']}" if "line" in evidence else "pasaje pendiente"
+            )
+            lines += [
+                f"- **{observation['status']}** · línea {claim['line']} · "
+                f"{evidence['key']} ({location}). {observation['explanation']}"
+            ]
+        if row.get("observations"):
+            lines.append("")
         if row.get("diagnostics"):
             lines += ["Diagnóstico del último intento:", "", "```text", row["diagnostics"], "```", ""]
     (directory / "report.md").write_text("\n".join(lines), encoding="utf-8")
@@ -257,6 +270,7 @@ def build_messages(source, target, prefix, records):
     payload = {
         "document": source,
         "target": asdict(target),
+        "declaration_name": target.name,
         "negation_name": target.name + "_negation",
         "checked_prefix": prefix,
         "previous_results": [
@@ -265,7 +279,20 @@ def build_messages(source, target, prefix, records):
         ],
     }
     return [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {
+            "role": "system",
+            "content": (
+                SYSTEM_PROMPT
+                + "\n\nRequired Lean declaration name:\n"
+                + "For defined or proved, use declaration_name verbatim as the "
+                  "name of the principal declaration. For disproved, use "
+                  "negation_name verbatim. Preserve the original meaning when "
+                  "renaming a symbol from the source text. For example, if the "
+                  "source calls the successor function f and declaration_name "
+                  "is successor, write `def successor (n : Nat) : Nat := n + 1`. "
+                  "Use checked_prefix for the actual Lean names of dependencies."
+            ),
+        },
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
 
@@ -349,9 +376,8 @@ def review_target(target, messages, prefix, project, directory, model, attempts,
 
 
 def review(source, targets, project, directory, model, attempts,
-           generator=generate, checker=lean_check):
+           generator=generate, checker=lean_check, *, sources=None):
     """Review in source order, accumulating only compiler-checked declarations."""
-    
     prefix = "import Mathlib\n\n"
     records = []
     completed = set()
@@ -380,6 +406,15 @@ def review(source, targets, project, directory, model, attempts,
         write_report(directory, records)
         print(f"{target.name}: {row['status']}")
 
+    if sources is not None:
+        observations = review_evidence(
+            source, mask_comments(source), targets, records, sources, model,
+            generator, lambda event: log_attempt(directory, event),
+        )
+        for row in records:
+            row["observations"] = observations.get(row["name"], [])
+        write_report(directory, records)
+
     return records
 
 
@@ -392,6 +427,10 @@ def main():
     parser.add_argument("--project", required=True, type=Path)
     parser.add_argument("--model", required=True)
     parser.add_argument("--attempts", type=int, default=3)
+    parser.add_argument("--review-evidence", action="store_true",
+                        help="Review explicit LaTeX references in statements and prose.")
+    parser.add_argument("--sources", type=Path,
+                        help="JSON file of citation keys with location and excerpt.")
     args = parser.parse_args()
     if args.attempts < 1:
         parser.error("--attempts must be at least 1.")
@@ -408,11 +447,16 @@ def main():
     else:
         source = args.latex
         targets = [Target("definition", name, name, source, 1, [])]
+    sources = load_sources(args.sources.expanduser()) if args.sources else (
+        {} if args.review_evidence else None
+    )
     directory = project / f"{name}_review"
     if directory.exists():
         parser.error(f"Output already exists: {directory}. Choose a different --name.")
     directory.mkdir()
-    records = review(source, targets, project, directory, args.model, args.attempts)
+    records = review(
+        source, targets, project, directory, args.model, args.attempts, sources=sources,
+    )
     print(f"Review saved in: {directory}")
     return 0 if all(x["status"] in ACCEPTED for x in records) else 1
 
