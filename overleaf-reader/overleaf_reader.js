@@ -1,4 +1,4 @@
-/* Isolated-world Overleaf panel. */
+
 (() => {
   "use strict";
   if (document.getElementById("xia-overleaf-reader")) return;
@@ -22,7 +22,11 @@
   let selectedFile = "";
   let bridgeSeen = false;
   let loadId = 0;
-  let status, fileStatus, list, download;
+  let reviewSnapshot = null;
+  let reviewMessage = "";
+  let reviewRunning = false;
+  let snapshotId = 0;
+  let status, fileStatus, list, download, reviewControl, reviewStatus;
 
   function text(tag, value, className) {
     const item = document.createElement(tag);
@@ -58,7 +62,6 @@
     const masked = maskComments(latex);
     const aliases = new Map(kinds.map(kind => [kind, kind]));
     const declarations = /\\newtheorem\*?\s*\{([^}]+)\}\s*(?:\[[^\]]*\]\s*)?\{([^}]+)\}/g;
-
     for (const match of masked.matchAll(declarations)) {
       const kind = match[2].trim().toLowerCase();
       if (kinds.includes(kind)) aliases.set(match[1], kind);
@@ -113,9 +116,7 @@
   function goTo(label, position) {
     const snapshot = source;
     return button(label, () => {
-      if (source === snapshot) {
-        send("XIA_READER_NAVIGATE", { position, source: snapshot });
-      }
+      if (source === snapshot) send("XIA_READER_NAVIGATE", { position, source: snapshot });
     });
   }
 
@@ -168,16 +169,21 @@
   function reportView(row, position) {
     const details = document.createElement("details");
     const state = leanStatus[row.status] || row.status || "Por revisar";
-    const count = row.observations.length;
+    const observations = Array.isArray(row.observations) ? row.observations : [];
+    const count = observations.length;
     const note = count ? " · " + count + (count === 1 ? " observación" : " observaciones") : "";
 
     details.append(text("summary", row.label + " · " + state + note));
+
     if (position !== null) {
       details.append(goTo("Ir al bloque · línea " + lineAt(source, position), position));
     } else {
       details.append(text("small", "No se localizó este bloque en el archivo activo."));
     }
-    if (row.explanation) details.append(text("p", row.explanation));
+
+    if (row.explanation) {
+      details.append(text("p", row.explanation));
+    }
 
     if (row.diagnostics) {
       const diagnostics = document.createElement("details");
@@ -187,14 +193,18 @@
       );
       details.append(diagnostics);
     }
-    for (const observation of row.observations) {
+
+    for (const observation of observations) {
       details.append(observationView(observation));
     }
+
     return details;
   }
 
   function render() {
     list.replaceChildren();
+    showReviewStatus();
+
     const latex = source;
     const entries = latex === null ? [] : outline(latex);
     const byPosition = new Map();
@@ -209,6 +219,7 @@
             entry.position >= position &&
             entry.position < position + row.source.length
           );
+
       if (matched && !byPosition.has(matched.position)) {
         byPosition.set(matched.position, row);
       } else {
@@ -235,7 +246,9 @@
       if (row) {
         item.append(reportView(row, entry.position));
       } else {
-        const suffix = entry.kind ? " · sin informe" : "";
+        const suffix = !entry.kind ? "" : reviewRunning && source === reviewSnapshot
+          ? " · pendiente"
+          : " · sin informe";
         item.append(goTo(entry.title + " · línea " + entry.line + suffix, entry.position));
       }
       list.append(item);
@@ -257,7 +270,6 @@
     )) {
       throw new Error("El archivo debe ser un report.json generado por Xia.");
     }
-
     return rows.map(row => ({
       ...row,
       label: typeof row.label === "string" && row.label ? row.label : row.name,
@@ -265,12 +277,130 @@
     }));
   }
 
+  function showReviewStatus() {
+    reviewControl.disabled = source === null || reviewRunning;
+    const changed = reviewSnapshot !== null && reviewSnapshot !== source;
+    reviewStatus.textContent = changed && reviewMessage
+      ? reviewMessage + " · El archivo activo cambió desde el inicio de esta revisión."
+      : reviewMessage;
+  }
+
+  function captureActiveSource() {
+    return new Promise((resolve, reject) => {
+      const requestId = ++snapshotId;
+
+      function onSnapshot(event) {
+        if (event.source !== window || event.origin !== location.origin) return;
+        if (
+          event.data?.type !== "XIA_READER_SNAPSHOT_RESULT" ||
+          event.data.requestId !== requestId
+        ) return;
+
+        clearTimeout(timer);
+        window.removeEventListener("message", onSnapshot);
+        const current = event.data.source;
+        if (typeof current === "string" && current.trim()) resolve(current);
+        else reject(new Error("Abre el archivo .tex en Código fuente."));
+      }
+
+      const timer = setTimeout(() => {
+        window.removeEventListener("message", onSnapshot);
+        reject(new Error("El editor de Overleaf no respondió. Recarga la pestaña y vuelve a intentar."));
+      }, 2000);
+
+      window.addEventListener("message", onSnapshot);
+      send("XIA_READER_SNAPSHOT", { requestId });
+    });
+  }
+
+  async function startReview() {
+    if (reviewRunning) return;
+    loadId += 1;
+    reviewRunning = true;
+    reviewSnapshot = null;
+    reviewMessage = "Leyendo el archivo activo…";
+    showReviewStatus();
+
+    try {
+      const snapshot = await captureActiveSource();
+      source = snapshot;
+      render();
+
+      const request = { type: "XIA_REVIEW_START", source: snapshot };
+      let result = await chrome.runtime.sendMessage(request);
+      if (result?.needsToken) {
+        const token = window.prompt("Pega el código de conexión de Xia que muestra la terminal.");
+        if (!token?.trim()) {
+          reviewMessage = "Conexión cancelada.";
+          return;
+        }
+        result = await chrome.runtime.sendMessage({ ...request, token });
+      }
+      if (result?.needsToken) {
+        throw new Error("Código inválido. Usa el código del servicio local que está abierto.");
+      }
+      if (!result?.review) {
+        throw new Error(result?.error || "El agente no devolvió una revisión.");
+      }
+
+      reviewSnapshot = snapshot;
+      selectedFile = "Revisión desde Overleaf";
+      report = [];
+      let previousRecords = "";
+      let update = result.review;
+
+      for (;;) {
+        const finished = update.state === "finished" || update.state === "failed";
+        const processed = update.records.length;
+
+        if (update.state === "checking_lean") {
+          reviewMessage = "Comprobando que Lean pueda cargar Mathlib…";
+        } else if (update.state === "finished") {
+          reviewMessage = "Revisión terminada · " + processed + " bloques procesados";
+        } else if (update.state === "failed") {
+          reviewMessage = "La revisión se detuvo · " + update.error;
+        } else {
+          reviewMessage = processed + " de " + update.total + " bloques procesados";
+          if (processed === update.total) reviewMessage += " · contrastando referencias…";
+        }
+
+        const currentRecords = JSON.stringify(update.records);
+        if (currentRecords !== previousRecords) {
+          previousRecords = currentRecords;
+          report = update.records;
+          render();
+        } else {
+          showReviewStatus();
+        }
+        if (finished) break;
+
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        const latest = await chrome.runtime.sendMessage({
+          type: "XIA_REVIEW_STATUS",
+          id: update.id,
+        });
+        if (!latest?.review) {
+          throw new Error(latest?.error || "Se perdió la conexión con la revisión.");
+        }
+        update = latest.review;
+      }
+    } catch (error) {
+      reviewMessage = error.message || "No se pudo iniciar la revisión.";
+    } finally {
+      reviewRunning = false;
+      render();
+    }
+  }
+
   async function loadReport(file) {
     const request = ++loadId;
     try {
       const rows = parseReport(await file.text());
       if (request !== loadId) return;
+
       report = rows;
+      reviewSnapshot = null;
+      reviewMessage = "";
       selectedFile = file.name;
       render();
     } catch {
@@ -295,8 +425,7 @@
   function start() {
     const host = document.createElement("div");
     host.id = "xia-overleaf-reader";
-    const shadow = host.attachShadow({ mode: "open" });
-
+    const shadow = host.attachShadow({ mode: "closed" });
     const style = text("style", `
       :host {
         position: fixed;
@@ -360,9 +489,14 @@
 
     status = text("p", "Conectando con el editor de Overleaf…");
     status.setAttribute("role", "status");
-    fileStatus = text("small", "Selecciona el report.json de este artículo.");
+    fileStatus = text("small", "");
     fileStatus.setAttribute("role", "status");
     list = document.createElement("ol");
+
+    reviewControl = button("Revisar", startReview);
+    reviewControl.disabled = true;
+    reviewStatus = text("p", "");
+    reviewStatus.setAttribute("role", "status");
 
     const input = document.createElement("input");
     input.type = "file";
@@ -370,18 +504,24 @@
     input.hidden = true;
     input.addEventListener("change", () => {
       const file = input.files[0];
-      if (file) loadReport(file);
+      if (file && !reviewRunning) loadReport(file);
       input.value = "";
     });
 
     download = button("Descargar LaTeX", downloadLatex);
     download.disabled = true;
+    const load = button("Cargar informe", () => {
+      if (!reviewRunning) input.click();
+    });
+
     content.append(
       status,
-      button("Cargar informe", () => input.click()),
+      reviewControl,
+      load,
       button("Reconectar", () => send("XIA_READER_REQUEST")),
       download,
       input,
+      reviewStatus,
       fileStatus,
       list,
     );

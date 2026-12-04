@@ -1,10 +1,9 @@
-/* Page-world bridge for the live CodeMirror editor. */
+/* Puente entre el panel de Xia y el editor CodeMirror de Overleaf. */
 (() => {
   "use strict";
 
   let view = null;
   let timer = null;
-
   const send = message => window.postMessage(message, location.origin);
 
   function publish() {
@@ -72,6 +71,12 @@
 
     if (data?.type === "XIA_READER_REQUEST") {
       publish();
+    } else if (data?.type === "XIA_READER_SNAPSHOT" && Number.isInteger(data.requestId)) {
+      send({
+        type: "XIA_READER_SNAPSHOT_RESULT",
+        requestId: data.requestId,
+        source: view ? view.state.doc.toString() : null,
+      });
     } else if (data?.type === "XIA_READER_NAVIGATE" && view) {
       const text = view.state.doc.toString();
 
@@ -80,9 +85,7 @@
         !Number.isInteger(data.position) ||
         data.position < 0 ||
         data.position > text.length
-      ) {
-        return;
-      }
+      ) return;
 
       view.dispatch({
         selection: { anchor: data.position },

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Xia — lectura de Overleaf",
-  "version": "0.1.2",
-  "description": "Prototipo: lee el archivo LaTeX activo y muestra sus bloques sin modificarlo.",
+  "name": "Xia — revisión matemática en Overleaf",
+  "version": "0.3.0",
+  "description": "Revisa el archivo LaTeX activo con el agente local de Xia.",
   "content_scripts": [
     {
       "matches": [
@@ -26,5 +26,14 @@
       "world": "ISOLATED",
       "run_at": "document_idle"
     }
-  ]
+  ],
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "review_worker.js"
+  }
 }
